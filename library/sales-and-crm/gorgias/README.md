@@ -102,6 +102,33 @@ Gorgias uses HTTP Basic auth: your account email is the username, an API key is 
    ```
 3. Verify with `gorgias-pp-cli doctor` — `Credentials: valid` means the values authenticate against `/account`. Alternatively, `gorgias-pp-cli auth set-token <email> <api-key>` persists them to `$XDG_CONFIG_HOME/gorgias-pp-cli/config.toml`.
 
+
+## Retry, rate-limit, and duplicate-send behavior
+
+Gorgias applies a shared account-level leaky bucket (40 requests per 20 seconds for API-key auth) and returns `X-Gorgias-Account-Api-Call-Limit` plus, on HTTP 429, `Retry-After`. The CLI retries transient failures instead of immediately failing time-sensitive support writes:
+
+- HTTP 429 is retried for every method because the request was rejected before processing. `Retry-After` (delta-seconds or HTTP-date) takes precedence over local backoff.
+- HTTP 500, 502, 503, 504, and network errors are retried for idempotent `GET`, `HEAD`, `PUT`, and `DELETE` requests.
+- Other `POST` endpoints are deliberately **not** retried after a 5xx or network failure: the server may have processed the write, and the CLI cannot prove a second POST is safe. `PATCH` is treated the same way because it is not inherently idempotent.
+- `POST /tickets/{id}/messages` (`tickets messages-create`) is the one duplicate-safe exception. Before every retried POST it re-reads that ticket's messages (newest-first when the API honors `order_by=created_datetime:desc`, scanning cursor pages otherwise, bounded at 25 pages). If it finds an agent message (`from_agent: true`) with the same whitespace-normalized `body_text` — or `body_html` when text is absent — created within the last 15 minutes and after the first attempt began, it returns that message as success and prints `message already posted by earlier attempt (id <id>); not re-sending` to stderr. If the duplicate check cannot be completed, the CLI does not POST again.
+
+Backoff is exponential with full jitter (500 ms base, capped at 8 s per sleep). Defaults are 5 retries after the initial attempt and a 120 s total retry budget per request. Tune or disable them with:
+
+| Flag | Environment variable | Default |
+| --- | --- | --- |
+| `--max-retries <n>` | `GORGIAS_PP_MAX_RETRIES` | `5` (`0` disables retries) |
+| `--retry-budget <duration>` | `GORGIAS_PP_RETRY_BUDGET_SECONDS` | `120s` |
+| `--no-retry` | `GORGIAS_PP_NO_RETRY=true` | retries enabled |
+| — | `GORGIAS_PP_RETRY_BASE_DELAY_MS` | `500` (advanced/test tuning) |
+
+When 429 retries are exhausted, stderr carries a single-line alert such as:
+
+```text
+gorgias-pp-cli ALERT: Gorgias rate limit persisted after 5 retries over 12s (HTTP 429) on GET /tickets; request NOT completed
+```
+
+Writes that still fail after their permitted retries emit the same `gorgias-pp-cli ALERT` shape. The process still uses the existing exit-code contract (`7` for HTTP 429, `5` for other API failures), and `--json`/`--agent` error envelopes keep their existing shape on stderr.
+
 ## Quick Start
 
 ```bash
@@ -323,6 +350,10 @@ See [CURSOR.md](./CURSOR.md).
 | `GORGIAS_BASE_URL` | Your tenant's API URL, e.g. `https://<tenant>.gorgias.com/api`. Gorgias is multi-tenant — there is no default. |
 | `GORGIAS_CONFIG` | Override path to the TOML config file (default `$XDG_CONFIG_HOME/gorgias-pp-cli/config.toml`). |
 | `GORGIAS_AUTO_REFRESH_TTL` | When set, reads sync first if the local mirror is older than this duration (e.g. `15m`). |
+| `GORGIAS_PP_MAX_RETRIES` | Retries after the initial request for transient failures (default `5`; `0` disables). |
+| `GORGIAS_PP_RETRY_BUDGET_SECONDS` | Maximum total retry budget per request in seconds (default `120`). |
+| `GORGIAS_PP_NO_RETRY` | Set to `true`/`1`/`yes`/`on` to disable automatic retries. |
+| `GORGIAS_PP_RETRY_BASE_DELAY_MS` | Advanced backoff base delay in milliseconds (default `500`), mainly useful for tests. |
 
 XDG paths are honored on Unix; on Windows the CLI falls back to `os.UserConfigDir` / `os.UserCacheDir`.
 
@@ -344,7 +375,7 @@ XDG paths are honored on Unix; on Windows the CLI falls back to `os.UserConfigDi
 
 **HTTP 400 on `events list --object-type Ticket`** — Gorgias requires `--object-id` alongside `--object-type`.
 
-**Rate limited (exit 7)** — slow down with `--rate-limit 2` or fetch from the local mirror after `sync`.
+**Rate limited (exit 7)** — the CLI already honors `Retry-After` and retries transient failures; if the final stderr line is a `gorgias-pp-cli ALERT`, the limit persisted beyond the retry budget. Slow down with `--rate-limit 2`, raise/lower the retry budget as appropriate (`--retry-budget`, `--max-retries`), or fetch from the local mirror after `sync`.
 
 **Local data feels stale** — set `GORGIAS_AUTO_REFRESH_TTL=15m`, or run `gorgias-pp-cli sync --full` to wipe and rebuild.
 

@@ -69,6 +69,9 @@ type rootFlags struct {
 	deliverSpec   string
 	timeout       time.Duration
 	rateLimit     float64
+	maxRetries    int
+	retryBudget   time.Duration
+	noRetry       bool
 	dataSource    string
 	freshnessMeta any
 
@@ -217,6 +220,10 @@ func isCobraUsageError(err error) bool {
 }
 
 func newRootCmd(flags *rootFlags) *cobra.Command {
+	envRetryOpts := client.RetryOptionsFromEnv()
+	flags.maxRetries = envRetryOpts.MaxRetries
+	flags.retryBudget = envRetryOpts.Budget
+
 	rootCmd := &cobra.Command{
 		Use:   "gorgias-pp-cli",
 		Short: `Gorgias CLI — Every Gorgias support workflow, agent-native, in one binary.`,
@@ -251,6 +258,9 @@ func newRootCmd(flags *rootFlags) *cobra.Command {
 	rootCmd.PersistentFlags().StringVar(&flags.profileName, "profile", "", "Apply values from a saved profile (see 'gorgias-pp-cli profile list')")
 	rootCmd.PersistentFlags().StringVar(&flags.deliverSpec, "deliver", "", "Route output to a sink: stdout (default), file:<path>, webhook:<url>")
 	rootCmd.PersistentFlags().Float64Var(&flags.rateLimit, "rate-limit", 0, "Max requests per second (0 to disable)")
+	rootCmd.PersistentFlags().IntVar(&flags.maxRetries, "max-retries", envRetryOpts.MaxRetries, "Retries after the initial request for transient failures (0 disables; overrides GORGIAS_PP_MAX_RETRIES)")
+	rootCmd.PersistentFlags().DurationVar(&flags.retryBudget, "retry-budget", envRetryOpts.Budget, "Maximum total time spent retrying one request (overrides GORGIAS_PP_RETRY_BUDGET_SECONDS)")
+	rootCmd.PersistentFlags().BoolVar(&flags.noRetry, "no-retry", false, "Disable automatic retries for transient failures (same as GORGIAS_PP_NO_RETRY=true)")
 
 	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
 		if flags.deliverSpec != "" {
@@ -367,6 +377,13 @@ func (f *rootFlags) newClient() (*client.Client, error) {
 		return nil, configErr(err)
 	}
 	c := client.New(cfg, f.timeout, f.rateLimit)
+	retryOpts := c.RetryOptions()
+	retryOpts.MaxRetries = f.maxRetries
+	retryOpts.Budget = f.retryBudget
+	if f.noRetry {
+		retryOpts.Disabled = true
+	}
+	c.SetRetryOptions(retryOpts)
 	c.DryRun = f.dryRun
 	c.NoCache = f.noCache
 	return c, nil
