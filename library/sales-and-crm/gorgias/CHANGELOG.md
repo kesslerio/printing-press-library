@@ -5,6 +5,14 @@ follows [Keep a Changelog](https://keepachangelog.com/) with one section
 per released tag. Each entry summarizes what a user would notice on
 upgrade.
 
+## Unreleased
+
+### Added
+
+- Added bounded automatic retry with exponential backoff and full jitter for transient Gorgias failures. HTTP 429 responses honor `Retry-After`; idempotent methods retry 429, 500/502/503/504, and network errors. Defaults are 5 retries and a 120-second per-request budget, configurable with `GORGIAS_PP_MAX_RETRIES`, `GORGIAS_PP_RETRY_BUDGET_SECONDS`, `GORGIAS_PP_NO_RETRY`, `--max-retries`, `--retry-budget`, or `--no-retry`.
+- Made `tickets messages-create` duplicate-safe across ambiguous 5xx/network failures: before any retried message POST, the CLI re-reads the ticket messages and returns the already-created agent message when body and recency match instead of sending twice. If that check fails, the CLI fails closed and does not re-POST.
+- Added a single-line `gorgias-pp-cli ALERT` stderr diagnostic when rate limiting persists after retries or a retried write still fails. `APIError` now carries response headers and parsed `Retry-After` metadata.
+
 ## 2026.7.1 - 2026-07-08
 
 - fix(catalog): require Go 1.26.5 across published modules (#1467).

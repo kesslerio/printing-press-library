@@ -28,14 +28,22 @@ type Client struct {
 	NoCache    bool
 	cacheDir   string
 	limiter    *cliutil.AdaptiveLimiter
+	retry      RetryOptions
+	retrySleep func(time.Duration)
+	retryRand  func() float64
+	errOut     io.Writer
 }
 
 // APIError carries HTTP status information for structured exit codes.
+// Headers are retained so callers can inspect rate-limit metadata such as
+// Retry-After and X-Gorgias-Account-Api-Call-Limit.
 type APIError struct {
 	Method     string
 	Path       string
 	StatusCode int
 	Body       string
+	Headers    http.Header
+	RetryAfter time.Duration
 }
 
 func (e *APIError) Error() string {
@@ -67,6 +75,8 @@ func New(cfg *config.Config, timeout time.Duration, rateLimit float64) *Client {
 		HTTPClient: httpClient,
 		cacheDir:   cacheDir,
 		limiter:    cliutil.NewAdaptiveLimiter(rateLimit),
+		retry:      retryOptionsFromEnv(),
+		errOut:     os.Stderr,
 	}
 }
 
@@ -192,7 +202,21 @@ func (c *Client) PatchWithHeaders(path string, body any, headers map[string]stri
 
 // do executes an HTTP request. headerOverrides, when non-nil, override global
 // RequiredHeaders for this specific request (used for per-endpoint API versioning).
+//
+// Transient failures are retried with exponential backoff and full jitter.
+// Idempotent methods retry on 429, selected 5xx statuses, and network errors.
+// Non-idempotent methods retry 429s (the API rejected rather than processed
+// the request); POST /tickets/{id}/messages additionally retries ambiguous
+// 5xx/network failures only after a successful duplicate check, so a customer
+// reply is never knowingly sent twice.
 func (c *Client) do(method, path string, params map[string]string, body any, headerOverrides map[string]string) (json.RawMessage, int, error) {
+	return c.doWithRetryStart(method, path, params, body, headerOverrides, time.Now())
+}
+
+// doWithRetryStart is do with a caller-supplied operation start. Message-create
+// duplicate checks share the original POST's start time so their retries spend
+// the same total retry budget rather than each receiving a fresh 120 seconds.
+func (c *Client) doWithRetryStart(method, path string, params map[string]string, body any, headerOverrides map[string]string, firstAttemptStarted time.Time) (json.RawMessage, int, error) {
 	targetURL := c.BaseURL + path
 
 	var bodyBytes []byte
@@ -218,77 +242,132 @@ func (c *Client) do(method, path string, params map[string]string, body any, hea
 		return c.dryRun(method, targetURL, path, params, bodyBytes, headerOverrides, authHeader)
 	}
 
-	// Per the project's no-retry-wrapper rule: one request, one response. 429
-	// and 5xx propagate as a typed *APIError; callers decide what to do.
-	if c.limiter != nil && c.limiter.Rate() > 0 {
-		c.limiter.Wait()
-	}
+	retryOpts := c.retry
+	retriesDone := 0
+	var finalErr error
+	var finalStatus int
 
-	var bodyReader io.Reader
-	if bodyBytes != nil {
-		bodyReader = strings.NewReader(string(bodyBytes))
-	}
-
-	req, err := http.NewRequest(method, targetURL, bodyReader)
-	if err != nil {
-		return nil, 0, fmt.Errorf("creating request: %w", err)
-	}
-	if bodyBytes != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	req.Header.Set("User-Agent", userAgent())
-
-	if params != nil {
-		q := req.URL.Query()
-		for k, v := range params {
-			if v != "" {
-				q.Set(k, v)
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 && isMessageCreatePost(method, path) {
+			duplicate, checkErr := c.findDuplicateMessage(path, bodyBytes, firstAttemptStarted)
+			if checkErr != nil {
+				err := fmt.Errorf("duplicate check for message-create failed; not re-sending the POST: %w", checkErr)
+				c.printRetryAlert(method, path, finalStatus, err, max(0, retriesDone-1), time.Since(firstAttemptStarted))
+				return nil, finalStatus, err
+			}
+			if duplicate != nil {
+				id := duplicateMessageID(duplicate)
+				fmt.Fprintf(c.stderr(), "message already posted by earlier attempt (id %s); not re-sending\n", id)
+				c.invalidateCache()
+				return duplicate, http.StatusOK, nil
 			}
 		}
-		req.URL.RawQuery = q.Encode()
-	}
 
-	if authHeader != "" {
-		req.Header.Set("Authorization", authHeader)
-	}
-	if c.Config != nil {
-		for k, v := range c.Config.Headers {
+		if c.limiter != nil && c.limiter.Rate() > 0 {
+			c.limiter.Wait()
+		}
+
+		var bodyReader io.Reader
+		if bodyBytes != nil {
+			bodyReader = bytes.NewReader(bodyBytes)
+		}
+
+		req, err := http.NewRequest(method, targetURL, bodyReader)
+		if err != nil {
+			return nil, 0, fmt.Errorf("creating request: %w", err)
+		}
+		if bodyBytes != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("User-Agent", userAgent())
+
+		if params != nil {
+			q := req.URL.Query()
+			for k, v := range params {
+				if v != "" {
+					q.Set(k, v)
+				}
+			}
+			req.URL.RawQuery = q.Encode()
+		}
+
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		if c.Config != nil {
+			for k, v := range c.Config.Headers {
+				req.Header.Set(k, v)
+			}
+		}
+		for k, v := range headerOverrides {
 			req.Header.Set(k, v)
 		}
-	}
-	for k, v := range headerOverrides {
-		req.Header.Set(k, v)
+
+		resp, requestErr := c.HTTPClient.Do(req)
+		networkFailure := requestErr != nil
+		var retryAfter time.Duration
+		var hasRetryAfter bool
+
+		if requestErr != nil {
+			finalStatus = 0
+			finalErr = fmt.Errorf("%s %s: %w", method, path, requestErr)
+		} else {
+			respBody, readErr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if readErr != nil {
+				networkFailure = true
+				finalStatus = resp.StatusCode
+				finalErr = fmt.Errorf("reading response: %w", readErr)
+			} else {
+				respBody = sanitizeJSONResponse(respBody)
+				finalStatus = resp.StatusCode
+
+				if resp.StatusCode < 400 {
+					if c.limiter != nil {
+						c.limiter.OnSuccess()
+					}
+					if method != http.MethodGet {
+						c.invalidateCache()
+					}
+					return json.RawMessage(respBody), resp.StatusCode, nil
+				}
+				if resp.StatusCode == 429 && c.limiter != nil {
+					c.limiter.OnRateLimit()
+				}
+				retryAfter, hasRetryAfter = retryAfterFromResponse(resp)
+				finalErr = &APIError{
+					Method:     method,
+					Path:       path,
+					StatusCode: resp.StatusCode,
+					Body:       truncateBody(respBody),
+					Headers:    resp.Header.Clone(),
+					RetryAfter: retryAfter,
+				}
+			}
+		}
+
+		if !shouldRetryRequest(method, path, finalStatus, networkFailure) {
+			break
+		}
+		if retryOpts.Disabled || retryOpts.MaxRetries <= retriesDone || retryOpts.Budget <= 0 {
+			break
+		}
+		if isMessageCreatePost(method, path) && finalStatus != http.StatusTooManyRequests && !hasMessageFingerprint(bodyBytes) {
+			// Without body_text/body_html there is no safe duplicate fingerprint;
+			// do not turn an ambiguous write failure into a possible double-send.
+			break
+		}
+
+		delay := c.retryDelay(retryOpts, retriesDone, retryAfter, hasRetryAfter)
+		if time.Since(firstAttemptStarted)+delay > retryOpts.Budget {
+			break
+		}
+		c.sleepForRetry(delay)
+		retriesDone++
 	}
 
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		return nil, 0, fmt.Errorf("%s %s: %w", method, path, err)
-	}
-	respBody, readErr := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if readErr != nil {
-		return nil, 0, fmt.Errorf("reading response: %w", readErr)
-	}
-	respBody = sanitizeJSONResponse(respBody)
-
-	if resp.StatusCode < 400 {
-		if c.limiter != nil {
-			c.limiter.OnSuccess()
-		}
-		if method != http.MethodGet {
-			c.invalidateCache()
-		}
-		return json.RawMessage(respBody), resp.StatusCode, nil
-	}
-	if resp.StatusCode == 429 && c.limiter != nil {
-		c.limiter.OnRateLimit()
-	}
-	return nil, resp.StatusCode, &APIError{
-		Method:     method,
-		Path:       path,
-		StatusCode: resp.StatusCode,
-		Body:       truncateBody(respBody),
-	}
+	c.printRetryAlert(method, path, finalStatus, finalErr, retriesDone, time.Since(firstAttemptStarted))
+	return nil, finalStatus, finalErr
 }
 
 // clientVersion holds the version string the User-Agent advertises.

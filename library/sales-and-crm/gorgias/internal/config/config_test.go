@@ -2,7 +2,6 @@ package config
 
 import (
 	"encoding/base64"
-	"os"
 	"path/filepath"
 	"testing"
 )
@@ -49,6 +48,10 @@ func TestAuthHeader_PreferStoredAuthHeader(t *testing.T) {
 }
 
 func TestSaveCredentials_RoundTripsToFile(t *testing.T) {
+	// Host shell credentials must not override the file this round-trip is
+	// asserting; otherwise a developer's real env vars leak into test output.
+	t.Setenv("GORGIAS_USERNAME", "")
+	t.Setenv("GORGIAS_API_KEY", "")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.toml")
 	cfg := &Config{Path: path}
@@ -115,9 +118,9 @@ func TestLoad_AuthSourceConfigWhenFileBacked(t *testing.T) {
 	if err := cfg.save(); err != nil {
 		t.Fatal(err)
 	}
-	// Ensure no env vars set
-	os.Unsetenv("GORGIAS_USERNAME")
-	os.Unsetenv("GORGIAS_API_KEY")
+	// Ensure no env vars set. t.Setenv restores the host values after the test.
+	t.Setenv("GORGIAS_USERNAME", "")
+	t.Setenv("GORGIAS_API_KEY", "")
 	loaded, err := Load(path)
 	if err != nil {
 		t.Fatal(err)

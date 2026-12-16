@@ -1,0 +1,20 @@
+{
+  "schema_version": 2,
+  "id": "gorgias-retry-backoff",
+  "applied_at": "2026-12-15",
+  "base_run_id": "20260512-201610",
+  "base_printing_press_version": "4.20.1",
+  "summary": "Adds bounded transient-failure retry with Retry-After-aware exponential backoff, response-header-carrying APIError values, rate-limit exhaustion alerts, and duplicate-safe retry for ticket message creation.",
+  "reason": "Bulk export jobs can exhaust Gorgias's shared account rate limit. Without retries, customer replies failed on transient 429s; blind POST retries would risk duplicate customer messages after ambiguous 5xx or network failures.",
+  "files": [
+    "internal/client/client.go",
+    "internal/client/retry.go",
+    "internal/client/client_test.go",
+    "internal/cli/root.go",
+    "internal/cli/retry_integration_test.go",
+    "internal/config/config_test.go",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "validated_outcome": "httptest coverage proves Retry-After handling, jittered 5xx GET retry, exhausted-429 alerting with exit code 7, duplicate recovery after ambiguous message-create failures without a second POST, one successful post after a 429 retry, no non-message POST retry on 5xx, and fail-closed behavior when the duplicate check fails."
+}
